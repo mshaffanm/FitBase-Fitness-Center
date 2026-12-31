@@ -3,7 +3,6 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import path from 'node:path';
 import crypto from 'node:crypto';
 import multer from 'multer';
-import { createServer as createViteServer } from 'vite';
 import { EventEmitter } from 'node:events';
 import { askFitBaseConcierge, type ChatTurn } from './server/aiConcierge.ts';
 import {
@@ -33,7 +32,6 @@ import {
 import {
   addDaysIso,
   computeDaysRemaining,
-  ensureUploadsDir,
   getGymClasses,
   getMemberProfiles,
   getNotificationSettings,
@@ -76,6 +74,8 @@ import type {
 } from './src/types.ts';
 
 const PORT = Number(process.env.PORT || 3000);
+// Vercel runs this app as a serverless function: no listen(), no timers, only /tmp is writable.
+const IS_VERCEL = Boolean(process.env.VERCEL);
 
 // ---- Plan period helpers: due dates follow the member's plan in CALENDAR months ----
 function planMonths(tier: string): number {
@@ -126,23 +126,30 @@ interface AuthedRequest extends Request {
   authUser?: UserProfile;
 }
 
-ensureUploadsDir();
+// Receipts live in a private Supabase Storage bucket: hosting disks are not permanent.
+const RECEIPT_BUCKET = 'receipts';
 
-const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => {
-    ensureUploadsDir();
-    cb(null, UPLOADS_DIR);
-  },
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname || '').toLowerCase() || '.png';
-    const safeExt = ['.png', '.jpg', '.jpeg', '.webp', '.pdf'].includes(ext) ? ext : '.png';
-    cb(null, `receipt-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${safeExt}`);
-  },
-});
+async function saveReceipt(file: Express.Multer.File): Promise<string> {
+  const ext = path.extname(file.originalname || '').toLowerCase();
+  const safeExt = ['.png', '.jpg', '.jpeg', '.webp', '.pdf'].includes(ext) ? ext : '.png';
+  const name = `receipt-${Date.now()}-${crypto.randomBytes(16).toString('hex')}${safeExt}`;
+  const storage = getSupabaseAdmin().storage;
+  const put = () =>
+    storage.from(RECEIPT_BUCKET).upload(name, file.buffer, { contentType: file.mimetype });
+
+  let { error } = await put();
+  if (error && /bucket not found/i.test(error.message)) {
+    await storage.createBucket(RECEIPT_BUCKET, { public: false });
+    ({ error } = await put());
+  }
+  if (error) throw new Error(`Receipt upload failed: ${error.message}`);
+  return `/uploads/${name}`;
+}
 
 const upload = multer({
-  storage,
-  limits: { fileSize: 6 * 1024 * 1024 },
+  storage: multer.memoryStorage(),
+  // Vercel rejects request bodies above about 4.5 MB
+  limits: { fileSize: 4 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     const allowed = ['image/png', 'image/jpeg', 'image/webp', 'application/pdf'];
     if (allowed.includes(file.mimetype)) {
@@ -473,7 +480,22 @@ async function startServer() {
   app.use(express.json({ limit: '2mb' }));
 
   // Serve uploaded payment receipts
+  // Older receipts may still be on disk; newer ones are served through short-lived signed links.
   app.use('/uploads', express.static(UPLOADS_DIR));
+  app.get('/uploads/:file', async (req, res, next) => {
+    try {
+      const { data } = await getSupabaseAdmin()
+        .storage.from(RECEIPT_BUCKET)
+        .createSignedUrl(req.params.file, 60);
+      if (!data) {
+        res.status(404).json({ error: 'Receipt not found.' });
+        return;
+      }
+      res.redirect(data.signedUrl);
+    } catch (err) {
+      next(err);
+    }
+  });
 
   // Public Supabase browser config (URL + non-secret Anon key only)
   app.get('/api/public/config', (_req, res) => {
@@ -1420,7 +1442,7 @@ async function startServer() {
             amount_pkr: parsedAmount,
             method,
             transaction_ref: transactionRef.trim(),
-            receipt_url: req.file ? `/uploads/${req.file.filename}` : null,
+            receipt_url: req.file ? await saveReceipt(req.file) : null,
             receipt_file_name: req.file ? req.file.originalname : null,
             notes: notes?.trim() || '',
             status: 'Pending',
@@ -3582,35 +3604,8 @@ async function startServer() {
     }
   );
 
-  // Handle errors cleanly (Supabase configuration errors -> 503)
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-    if (err instanceof SupabaseConfigError) {
-      res.status(503).json({ error: err.message });
-      return;
-    }
-    if (err instanceof Error) {
-      res.status(400).json({ error: err.message });
-      return;
-    }
-    res.status(500).json({ error: 'Unexpected server error.' });
-  });
-
-  if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
-  }
-
   // Daily Subscription Expiration & WhatsApp Notification Scheduler
-  const checkDailyCron = async () => {
+  const checkDailyCron = async (fromVercelCron = false) => {
     if (!isSupabaseConfigured()) return;
     try {
       const settings = await getNotificationSettings();
@@ -3619,9 +3614,9 @@ async function startServer() {
       const currentHm = now.toTimeString().slice(0, 5);
       const targetHm = settings.dailyCronTime || '08:00';
       const alreadySweptToday = settings.lastSweepAt?.startsWith(today);
-      if (!alreadySweptToday && currentHm >= targetHm) {
+      if (!alreadySweptToday && (fromVercelCron || currentHm >= targetHm)) {
         const handledByTwoDay = new Set<string>();
-        if (settings.whatsappEnabled) {
+        if (settings.whatsappEnabled && !IS_VERCEL) {
           try {
             const twoDayRes = await sendTwoDayExpirationRemindersViaBaileys({
               triggerType: 'Daily Cron',
@@ -3642,6 +3637,55 @@ async function startServer() {
       console.error('[Cron] Daily sweep tick failed:', cronErr instanceof Error ? cronErr.message : cronErr);
     }
   };
+  // Vercel Cron (schedule in vercel.json). Vercel sends "Authorization: Bearer <CRON_SECRET>".
+  app.get('/api/cron/sweep', async (req, res) => {
+    const secret = process.env.CRON_SECRET;
+    if (!secret || req.header('Authorization') !== `Bearer ${secret}`) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+    await checkDailyCron(true);
+    res.json({ ok: true });
+  });
+
+  // Unknown API paths return JSON instead of the HTML page
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API route not found.' });
+  });
+
+  // Handle errors cleanly (Supabase configuration errors -> 503)
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof SupabaseConfigError) {
+      res.status(503).json({ error: err.message });
+      return;
+    }
+    if (err instanceof Error) {
+      res.status(400).json({ error: err.message });
+      return;
+    }
+    res.status(500).json({ error: 'Unexpected server error.' });
+  });
+
+  if (IS_VERCEL) {
+    // Vercel serves dist/ itself; this function only handles /api.
+    return app;
+  }
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
   void checkDailyCron();
   setInterval(() => {
     void checkDailyCron();
@@ -3656,9 +3700,17 @@ async function startServer() {
       });
     }
   });
+
+  return app;
 }
 
-startServer().catch((err) => {
+const appReady = startServer().catch((err) => {
   console.error('[Server] Fatal startup error:', err instanceof Error ? err.message : err);
   process.exit(1);
 });
+
+// Used by api/index.js on Vercel
+export default async function handler(req: Request, res: Response) {
+  const app = await appReady;
+  app(req, res);
+}
